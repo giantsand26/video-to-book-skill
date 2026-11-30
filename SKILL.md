@@ -40,7 +40,7 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
 
 翻译/校订是「输入输出等长」的任务，正文 token 是硬成本省不掉，但流程浪费可省 70%。务必遵守：
 
-- **agent 绝不读全文**：`grouped.txt`/转写结果只喂给脚本，绝不读进 agent 上下文——这是最大的浪费源（贵模型反复读全文会让 token 膨胀数倍）。章节用 `split_chapters.py` 本地按停顿切分，组装用 `assemble.py` 本地拼装，二者零 API。说话人标注默认不做；仅访谈/对话类且用户明确要求时才用 flash 一个 pass 处理，agent 不参与。
+- **agent 绝不读全文**：`grouped.txt`/转写结果只喂给脚本，绝不读进 agent 上下文——这是最大的浪费源（贵模型反复读全文会让 token 膨胀数倍）。章节用 `split_chapters.py` 本地按停顿切分，组装用 `assemble.py` 本地拼装，二者零 API。说话人标注默认不做；仅访谈/对话类且用户明确要求时才用 Codex 低成本模型做一个 pass，agent 不参与。
 - **校订/翻译用 `run_batches.py` 串行执行，绝不并发**：`python3 scripts/run_batches.py work/batches --sleep 4`。串行 + 每批间冷却从根上避开限流（并发曾把 18 次理想调用膨胀成约 100 次）；脚本内建指数退避与「只补缺失段」循环，不要手动并发或绕过它。
 - **失败只补缺失段，不整批重发**：`accept` 后程序自动重新生成「仅含未完成记录」的请求，只处理 `pending.json` 里列出的；连续两次失败的段交当前会话补。指数退避 5s→10s→20s。
 - **finish 后用 `assemble.py` 组装成稿**：`finish` 输出 `translated.txt` 后，用 `assemble.py` 直接拼 frontmatter + 章节 + 正文，agent 不读全文拼装。
@@ -65,13 +65,13 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
      `yt-dlp -f "bestaudio/best" -x --audio-format mp3 --extractor-args "youtube:player_client=web_embedded" --js-runtimes "node:$(command -v node)" -o "audio.%(ext)s" URL`
 4. **分组 + 分章**（本地，零 API）：`scripts/group.py <transcript.json> <grouped.txt>` 按句末标点 + 字数分段、加 `[MM:SS]` 时间戳；`scripts/split_chapters.py <transcript.json> <chapters.json>` 按停顿间隔划分章节边界。二者都不调模型，替代 agent 读全文分章。
 5. **翻译 + 拼装成稿（agent 不读全文）**：
-   - 翻译/校订：`batch_text.py prepare` → `run_batches.py work/batches --sleep 4`（串行调 flash）→ `batch_text.py finish` 得 `translated.txt`。agent 只发命令，不读全文、不翻译。
-   - 拼装：`scripts/assemble.py <translated.txt> <chapters.json> <meta.json> <输出.md>` 自动拼 frontmatter + 章节 + 版权声明。agent 只写几行 `meta.json`（title/channel/date/duration/url/language）。如需语义化章节标题，先跑 `title_chapters.py`（flash 每章一次调用、输入约 150 字，成本极低），否则章节用时间范围标题。
+   - 翻译/校订：`batch_text.py prepare` → `run_batches.py work/batches --sleep 4`（串行调用 Codex 的低成本模型）→ `batch_text.py finish` 得 `translated.txt`。agent 只发命令，不读全文、不翻译。
+   - 拼装：`scripts/assemble.py <translated.txt> <chapters.json> <meta.json> <输出.md>` 自动拼 frontmatter + 章节 + 版权声明。agent 只写几行 `meta.json`（title/channel/date/duration/url/language）。如需语义化章节标题，先跑 `title_chapters.py`（Codex 低成本模型每章一次调用、输入约 150 字），否则章节用时间范围标题。
    - 旧脚本 `translate.py` 仅供不要求时间戳的兼容流程：
      ```
      python3 scripts/translate.py <transcript.json|grouped.txt> <输出.md>
      ```
-     依赖 `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN`；缺少配置时使用默认 JSON 分批流程，不为每批启动带完整上下文的代理。中文仍须完成语义校订及抽查。
+     旧入口仅用于历史兼容。Codex 默认流程使用 `run_batches.py`。可通过 `CODEX_TRANSLATION_MODEL` 指定低成本模型，未指定时沿用 Codex 当前配置模型。中文仍须完成语义校订及抽查。
 6. **转 EPUB**：`python3 scripts/md2epub.py <md路径> <输出.epub>`，输出到 `~/Downloads`。**EPUB 文件必须使用清理后的完整视频标题命名，不能使用 YouTube 视频 ID、序号或 `audio/transcript` 等临时名**；去掉文件系统不支持的字符，将空格和标题中的分隔符统一为短横线，保留足够信息便于在书架中识别。例如：`陈吉宁为何落马.epub`、`用AI学任何想学的东西-4个方法教你一步步做到.epub`。
 7. **归档到 readify 待上传文件夹**：`mkdir -p ~/同步空间/readify待上传 && cp "<输出.epub>" ~/同步空间/readify待上传/`，把新生成的 EPUB 复制进去，便于用户一次性拖入 readify.ai 书架。
 8. **readify.ai 书架**：提示用户手动登录 `https://app.readifyai.com/library` 上传（需登录，无法自动化）；上传时可整批从 `~/同步空间/readify待上传/` 拖入。
@@ -90,13 +90,13 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
 ## 脚本（本 skill 的 scripts/ 目录下）
 
 - `batch_text.py prepare|accept|finish` —— 默认处理入口：结构化小批次、逐 ID 缓存、输入变更检测、只补失败段落、完整性检查。无额外依赖和模型调用；`--help` 查看参数。
-- `run_batches.py <workdir> [--sleep 4] [--max-retry 5] [--glossary FILE]` —— 串行执行批请求：逐批调 API（绝不并发）、批间冷却、失败指数退避、自动 accept 循环只补缺失段。依赖与 `translate.py` 相同的环境变量。
+- `run_batches.py <workdir> [--sleep 4] [--max-retry 5] [--glossary FILE]` —— 串行执行批请求：逐批调用 Codex CLI（绝不并发）、批间冷却、失败指数退避、自动 accept 循环只补缺失段。可选环境变量 `CODEX_TRANSLATION_MODEL` 指定模型。
 
 - `transcribe.py <audio.mp3> <transcript.json> [language]` —— faster-whisper small / int8 / beam5 / vad；第三个参数指定语言，缺省 `zh`（中文带简体断句提示词），传 `en` 等其他语言码则按该语言转写。
-- `translate.py <transcript.json|grouped.txt> <输出.md> [model] [base_url]` —— 分块忠实翻译为简体中文（模型/通道自动跟随环境变量，块间不共享上下文、流式写文件、断点续传、失败切半重试、剥离国旗 emoji 规避内容风控），把翻译从 agent 上下文剥离以省 token。读 `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）、`ANTHROPIC_DEFAULT_HAIKU_MODEL`、`ANTHROPIC_BASE_URL`；`CHUNK_CHARS` 控制单块字符数。
+- `translate.py <transcript.json|grouped.txt> <输出.md> [model] [base_url]` —— 旧版兼容翻译入口。Codex 默认优先使用 `run_batches.py`，翻译模型应选择便宜、稳定、适合中英翻译和长批量处理的 Codex 可用模型。
 - `group.py <transcript.json> <grouped.txt>` —— 分段 + 时间戳。
 - `split_chapters.py <transcript.json> <chapters.json> [--gap 4] [--min 60]` —— 按停顿间隔自动划分章节边界（零 API），替代 agent 读全文分章。
-- `title_chapters.py <translated.txt> <chapters.json> [--chars 150] [--sleep 1]` —— 可选：用 flash 给每章起 6-12 字语义标题（每章一次调用，输入约 150 字），写回 chapters.json 的 title。
+- `title_chapters.py <translated.txt> <chapters.json> [--chars 150] [--sleep 1]` —— 可选：用 Codex 低成本模型给每章起 6-12 字语义标题（每章一次调用，输入约 150 字），写回 chapters.json 的 title。
 - `assemble.py <translated.txt> <chapters.json> <meta.json> <输出.md>` —— 本地拼装成稿（零 API）：frontmatter + 按时间戳归入章节 + 版权声明，章节标题优先用 title、否则用时间范围，替代 agent 读全文拼装。
 - `md2epub.py <md路径> <epub路径>` —— 标准 EPUB3（含目录 nav + toc.ncx），按 `##` 分章，`## 视频信息` 表格并入封面页。
 

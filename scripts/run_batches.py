@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """run_batches.py — 串行执行 batch_text.py 生成的批请求（防限流）。
 
-逐批读取 pending.json 列出的 request，串行调用模型 API（绝不并发），
+逐批读取 pending.json 列出的 request，串行调用 Codex CLI（绝不并发），
 每批之间 sleep 冷却，失败指数退避；写 result.json 并 accept，循环直到全部接受。
 
 用法:
     python3 run_batches.py <workdir> [--sleep 4] [--max-retry 5] [--glossary FILE]
 
-依赖环境变量（与 translate.py 一致）:
-    ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN(或 API_KEY) / ANTHROPIC_DEFAULT_HAIKU_MODEL
+可选环境变量:
+    CODEX_TRANSLATION_MODEL 低成本翻译模型名，缺省使用 Codex 当前配置模型
 
 为什么必须串行：并发会触发限流 → 整批重发 → token 膨胀数倍。
 串行 + 冷却从根上避开限流，是省 token 的关键。
@@ -18,40 +18,27 @@ import argparse
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
-socket.setdefaulttimeout(120)
-
-BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "").rstrip("/")
-MODEL = os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL") or os.environ.get("ANTHROPIC_MODEL")
-AUTH_TOKEN = os.environ.get("ANTHROPIC_AUTH_TOKEN")
-API_KEY = os.environ.get("ANTHROPIC_API_KEY")
+MODEL = os.environ.get("CODEX_TRANSLATION_MODEL", "")
+CODEX = os.environ.get("CODEX_APP_RUNTIME_CLI_PATH", "codex")
 BATCH_TEXT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "batch_text.py")
 
 
-def auth_headers():
-    if AUTH_TOKEN:
-        return {"Authorization": f"Bearer {AUTH_TOKEN}"}
-    if API_KEY:
-        return {"x-api-key": API_KEY}
-    raise RuntimeError("缺少 ANTHROPIC_AUTH_TOKEN 或 ANTHROPIC_API_KEY")
-
-
-def call_api(system, user):
-    endpoint = BASE_URL + "/v1/messages"
-    payload = {"model": MODEL, "max_tokens": 8192, "system": system,
-               "messages": [{"role": "user", "content": user}]}
-    headers = {"anthropic-version": "2023-06-01", "content-type": "application/json"}
-    headers.update(auth_headers())
-    req = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode())
-    return "".join(b.get("text", "") for b in data["content"] if b.get("type") == "text")
+def call_codex(system, user):
+    prompt = system + "\n\n" + user
+    cmd = [CODEX, "exec", "--ephemeral", "--skip-git-repo-check",
+           "--sandbox", "read-only", "--color", "never"]
+    if MODEL:
+        cmd.extend(["--model", MODEL])
+    result = subprocess.run(cmd, input=prompt, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            timeout=300, check=False)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"Codex CLI 退出码 {result.returncode}")
+    return result.stdout.strip()
 
 
 def extract_json(text):
@@ -70,7 +57,7 @@ def process_request(reqfile, glossary):
                 "只输出 JSON 数组，不要任何解释。")
     lines = [f"id={r['id']} timestamp={r['timestamp']}\n原文：{r['text']}" for r in records]
     user = "\n\n".join(lines)
-    return extract_json(call_api(system, user))
+    return extract_json(call_codex(system, user))
 
 
 def run_pending(work, glossary, sleep_sec, max_retry):

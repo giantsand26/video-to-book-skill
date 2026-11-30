@@ -3,36 +3,32 @@
 """
 translate.py — 分块翻译视频转写为简体中文 markdown（忠实翻译，不转述）
 
-把「翻译」从 agent 上下文里剥离，直接调 API 分块翻译：
+把「翻译」从 agent 上下文里剥离，直接调用 Codex CLI 分块翻译：
 块与块互不共享上下文，译文流式追加写文件，从根本上省 token。
 
 用法:
-    python3 translate.py <transcript.json|grouped.txt> <输出.md> [model] [base_url]
+    python3 translate.py <transcript.json|grouped.txt> <输出.md> [model]
 
     transcript.json : faster-whisper 输出（[{"start","end","text"}...]）
     grouped.txt     : group.py 输出（带 [MM:SS] 前缀，时间戳会被剥离）
 
-模型与通道自动跟随 Claude Code 环境变量（不写死版本）:
-    ANTHROPIC_DEFAULT_HAIKU_MODEL  优先用作翻译模型（如 deepseek-v4-flash）
-    ANTHROPIC_MODEL                备用模型
-    ANTHROPIC_BASE_URL             API 通道（如 https://api.deepseek.com/anthropic）
-    ANTHROPIC_AUTH_TOKEN           Bearer 认证（DeepSeek 等兼容接口）
-    ANTHROPIC_API_KEY              x-api-key 认证（Anthropic 官方）
+Codex 版本使用本机 Codex CLI，模型由 Codex 当前配置决定，也可用
+CODEX_TRANSLATION_MODEL 指定低成本模型。
     CHUNK_CHARS                    可选，单块字符数，默认 2500
 
-    model / base_url 也可用命令行参数显式覆盖。
+    model 可用命令行参数显式覆盖。
 
 特性:
     - 断点续传：中途报错/中断，重跑会从上次完成处继续
     - 自动重试：单块失败先切半再试，仍失败则打印 request_id 并中止
-    - 自动剥离国旗 emoji：规避 DeepSeek 的「Content Exists Risk」字形级风控
+    - 自动剥离国旗 emoji，减少特殊符号触发内容过滤的概率
 """
 
 import json
 import os
 import re
+import subprocess
 import sys
-import urllib.request
 import urllib.error
 
 # ---------------------------------------------------------------------------
@@ -54,7 +50,7 @@ SYSTEM_PROMPT = (
 
 # ---------------------------------------------------------------------------
 # 剥离国旗 emoji（region indicator symbols U+1F1E6..U+1F1FF）
-# DeepSeek 的内容风控按「字形」匹配，国旗符号是最常见触发点，翻译前先剥离。
+# 国旗符号在部分模型的内容过滤中可能触发误判，翻译前先剥离。
 # ---------------------------------------------------------------------------
 def strip_flags(text):
     return re.sub(r"[\U0001F1E6-\U0001F1FF]", "", text)
@@ -90,29 +86,20 @@ def split_chunks(text):
 
 
 # ---------------------------------------------------------------------------
-# API 调用（urllib 直连，零依赖，模型/通道均由环境变量决定）
+# Codex CLI 调用
 # ---------------------------------------------------------------------------
 def call_api(text, model, base_url, auth_headers):
-    endpoint = base_url.rstrip("/") + "/v1/messages"
-    payload = {
-        "model": model,
-        "max_tokens": MAX_TOKENS,
-        "system": SYSTEM_PROMPT,
-        "messages": [{"role": "user", "content": text}],
-    }
-    headers = {
-        "anthropic-version": API_VERSION,
-        "content-type": "application/json",
-    }
-    headers.update(auth_headers)
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-    )
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return "".join(b.get("text", "") for b in data["content"] if b.get("type") == "text")
+    codex = os.environ.get("CODEX_APP_RUNTIME_CLI_PATH", "codex")
+    cmd = [codex, "exec", "--ephemeral", "--skip-git-repo-check",
+           "--sandbox", "read-only", "--color", "never"]
+    if model:
+        cmd.extend(["--model", model])
+    result = subprocess.run(cmd, input=SYSTEM_PROMPT + "\n\n" + text,
+                            text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=600, check=False)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"Codex CLI 退出码 {result.returncode}")
+    return result.stdout.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -149,36 +136,18 @@ def main():
 
     src, out = sys.argv[1], sys.argv[2]
 
-    # 模型：命令行 > ANTHROPIC_DEFAULT_HAIKU_MODEL > ANTHROPIC_MODEL
+    # 模型：命令行 > CODEX_TRANSLATION_MODEL > Codex 当前配置
     model = sys.argv[3] if len(sys.argv) > 3 else (
-        os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
-        or os.environ.get("ANTHROPIC_MODEL")
+        os.environ.get("CODEX_TRANSLATION_MODEL")
+        or ""
     )
-    # 通道：命令行 > ANTHROPIC_BASE_URL
-    base_url = sys.argv[4] if len(sys.argv) > 4 else os.environ.get("ANTHROPIC_BASE_URL")
-
-    # 认证：AUTH_TOKEN（Bearer）优先，fallback 到 API_KEY（x-api-key）
-    auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if auth_token:
-        auth_headers = {"Authorization": f"Bearer {auth_token}"}
-    elif api_key:
-        auth_headers = {"x-api-key": api_key}
-    else:
-        print("缺少 ANTHROPIC_AUTH_TOKEN 或 ANTHROPIC_API_KEY 环境变量", file=sys.stderr)
-        sys.exit(1)
-
-    if not model:
-        print("未指定模型：请设 ANTHROPIC_DEFAULT_HAIKU_MODEL 或用命令行参数传入", file=sys.stderr)
-        sys.exit(1)
-    if not base_url:
-        print("未指定通道：请设 ANTHROPIC_BASE_URL 或用命令行参数传入", file=sys.stderr)
-        sys.exit(1)
+    base_url = ""
+    auth_headers = {}
 
     text = strip_flags(load_text(src))
     chunks = split_chunks(text)
     total = len(chunks)
-    print(f"共 {total} 块，每块约 {CHUNK_CHARS} 字，模型 {model}，通道 {base_url}")
+    print(f"共 {total} 块，每块约 {CHUNK_CHARS} 字，Codex 模型 {model or '当前配置'}")
 
     # 断点续传：从 progress 文件读取已完成块数
     progress_path = out + ".progress"
