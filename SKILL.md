@@ -28,7 +28,7 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
 - 转写仍可用现有 faster-whisper small/int8。先对短样本测量耗时和质量，再决定模型、beam 或并行度；Apple Silicon 的 faster-whisper CPU 路径不能当作 Metal 加速。不要在同一 CPU 上盲目启动多个重模型。降低模型大小须以样本质量为依据。
 - 分组后优先使用 `batch_text.py` 代替旧 `translate.py`。旧脚本会剥离时间戳，其块数断点不验证输入，不能用于要求逐段对应的成品。
 - `python3 scripts/batch_text.py prepare grouped.txt work/batches --mode translate [--glossary glossary.txt]`：生成最多12段、目标3000字符的 JSON 请求；单个超长段保留完整，必要时先人工细分源段再创建新的工作目录。
-- 只读取 `work/batches/pending.json` 中列出的请求；旧请求文件是历史记录。每个工作单元仅接收该请求的短指令、术语表和记录，不重复加载全篇、skill 或历史。**批请求用 `python3 scripts/run_batches.py work/batches --sleep 4` 串行执行，绝不并发**——并发会触发限流→反复重试→token 膨胀数倍，这是最大的浪费源；缺少 API 时可由当前会话直接处理 JSON。
+- 只读取 `work/batches/pending.json` 中列出的请求；旧请求文件是历史记录。每个工作单元仅接收该请求的短指令、术语表和记录，不重复加载全篇、skill 或历史。**批请求用 `python3 scripts/run_batches.py work/batches --sleep 4` 串行执行，绝不并发**——并发会触发限流→反复重试→token 膨胀数倍，这是最大的浪费源；缺 API 就停止并提示配置环境变量，绝不回退到 agent 读全文处理。
 - 返回 JSON 数组后：`python3 scripts/batch_text.py accept work/batches result.json`。程序按 ID、时间戳和非空正文接受结果并缓存，重新生成仅含未完成记录的请求。串行接受结果，避免同时修改状态文件。连续两次失败的段落交当前会话校订或报告具体阻碍，不无限重试全文。
 - `python3 scripts/batch_text.py finish work/batches translated.txt`：缺一段就拒绝生成，全部通过才按原顺序原子写入。输入或术语表变化会拒绝复用旧状态；重新执行相同 prepare 可安全续跑。译文仍须抽查语义，ID 一致不代表没有内容错位。
 - 中文先用 `--mode polish` 标出长段缺标点和重复异常，只把这些段交模型；规则不能证明其余段落合格。抽查开头、中间、结尾以及专名密集段。若普遍不通顺，或用户要求全篇校订，使用新工作目录加 `--all`，不能凭标点数量宣布校订完成。禁止按固定字数盲目插入句号、按通用字典替换人名。
@@ -40,10 +40,10 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
 
 翻译/校订是「输入输出等长」的任务，正文 token 是硬成本省不掉，但流程浪费可省 70%。务必遵守：
 
-- **读全文只一次**：把 `grouped.txt`/转写结果一次性读完进上下文，然后**分多次输出** `layout.json`（先出章节边界，再出说话人映射和 glossary），不重读全文。不要把「章节划分」和「说话人追踪」挤进同一次输出——三种注意力模式混在一次 pass 里易顾此失彼，说话人映射最易降质。之后分节、说话人标注、组装一律用 `layout.json`。
+- **agent 绝不读全文**：`grouped.txt`/转写结果只喂给脚本，绝不读进 agent 上下文——这是最大的浪费源（贵模型反复读全文会让 token 膨胀数倍）。章节用 `split_chapters.py` 本地按停顿切分，组装用 `assemble.py` 本地拼装，二者零 API。说话人标注默认不做；仅访谈/对话类且用户明确要求时才用 flash 一个 pass 处理，agent 不参与。
 - **校订/翻译用 `run_batches.py` 串行执行，绝不并发**：`python3 scripts/run_batches.py work/batches --sleep 4`。串行 + 每批间冷却从根上避开限流（并发曾把 18 次理想调用膨胀成约 100 次）；脚本内建指数退避与「只补缺失段」循环，不要手动并发或绕过它。
 - **失败只补缺失段，不整批重发**：`accept` 后程序自动重新生成「仅含未完成记录」的请求，只处理 `pending.json` 里列出的；连续两次失败的段交当前会话补。指数退避 5s→10s→20s。
-- **finish 直接组装成稿**：`finish` 输出后用 `layout.json` 直接拼最终 markdown，不再重读全文、不再单独跑一遍组装。
+- **finish 后用 `assemble.py` 组装成稿**：`finish` 输出 `translated.txt` 后，用 `assemble.py` 直接拼 frontmatter + 章节 + 正文，agent 不读全文拼装。
 - **精简输出格式**：模型输出用纯文本 `#id|text` 替代 JSON 对象，省掉 JSON 括号和 timestamp 字段的结构开销。**必须保留 `#id` 锚点**——`accept` 靠 id+timestamp 双校验拒绝错位段，退化成「仅 text 靠顺序对应」会毁掉这道安全网；配套一个轻量解析器。
 - **精简 prompt + 按需 glossary**：system prompt 只留硬约束（忠实逐句、保留口吻、不改原意），去掉客套话；glossary 只传本批实际出现的专名，不整张传。
 - **中文默认全篇校订（`--all`），不默认只修脏段**：Whisper 中文的逗号切句、缺标点、近音错字普遍存在且规则检测不到，默认直接全篇捋顺。只有抽样（分层：开头/中间/结尾 + 专名密集段 + 低音质段）显示近乎干净时，才跳过全篇。错字聚集分布，10% 小样本极易漏掉重灾区，不能凭标点数量或小样本抽样宣布「干净」。
@@ -63,12 +63,15 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
      ```
    - 音频下载（yt-dlp）：
      `yt-dlp -f "bestaudio/best" -x --audio-format mp3 --extractor-args "youtube:player_client=web_embedded" --js-runtimes "node:$(command -v node)" -o "audio.%(ext)s" URL`
-4. **分组**（可选，需时间戳时）：`scripts/group.py <transcript.json> <grouped.txt>`，按句末标点 + 字数分段、加 `[MM:SS]` 时间戳。
-5. **整理成 markdown（忠实翻译，不转述）**：默认使用上面的 `batch_text.py` 处理英文翻译及中文校订，再按下方原则补 frontmatter、可确定的说话人标注、分节和版权声明。下面旧 API 脚本仅供不要求时间戳的兼容流程使用：
-   ```
-   python3 scripts/translate.py <transcript.json|grouped.txt> <输出.md>
-   ```
-   旧脚本依赖 `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN`；缺少配置时使用默认 JSON 分批流程，不为每批启动带完整上下文的代理。中文仍须完成语义校订及抽查。
+4. **分组 + 分章**（本地，零 API）：`scripts/group.py <transcript.json> <grouped.txt>` 按句末标点 + 字数分段、加 `[MM:SS]` 时间戳；`scripts/split_chapters.py <transcript.json> <chapters.json>` 按停顿间隔划分章节边界。二者都不调模型，替代 agent 读全文分章。
+5. **翻译 + 拼装成稿（agent 不读全文）**：
+   - 翻译/校订：`batch_text.py prepare` → `run_batches.py work/batches --sleep 4`（串行调 flash）→ `batch_text.py finish` 得 `translated.txt`。agent 只发命令，不读全文、不翻译。
+   - 拼装：`scripts/assemble.py <translated.txt> <chapters.json> <meta.json> <输出.md>` 自动拼 frontmatter + 章节 + 版权声明。agent 只写几行 `meta.json`（title/channel/date/duration/url/language）。
+   - 旧脚本 `translate.py` 仅供不要求时间戳的兼容流程：
+     ```
+     python3 scripts/translate.py <transcript.json|grouped.txt> <输出.md>
+     ```
+     依赖 `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN`；缺少配置时使用默认 JSON 分批流程，不为每批启动带完整上下文的代理。中文仍须完成语义校订及抽查。
 6. **转 EPUB**：`python3 scripts/md2epub.py <md路径> <输出.epub>`，输出到 `~/Downloads`。**EPUB 文件必须使用清理后的完整视频标题命名，不能使用 YouTube 视频 ID、序号或 `audio/transcript` 等临时名**；去掉文件系统不支持的字符，将空格和标题中的分隔符统一为短横线，保留足够信息便于在书架中识别。例如：`陈吉宁为何落马.epub`、`用AI学任何想学的东西-4个方法教你一步步做到.epub`。
 7. **归档到 readify 待上传文件夹**：`mkdir -p ~/同步空间/readify待上传 && cp "<输出.epub>" ~/同步空间/readify待上传/`，把新生成的 EPUB 复制进去，便于用户一次性拖入 readify.ai 书架。
 8. **readify.ai 书架**：提示用户手动登录 `https://app.readifyai.com/library` 上传（需登录，无法自动化）；上传时可整批从 `~/同步空间/readify待上传/` 拖入。
@@ -92,6 +95,8 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
 - `transcribe.py <audio.mp3> <transcript.json> [language]` —— faster-whisper small / int8 / beam5 / vad；第三个参数指定语言，缺省 `zh`（中文带简体断句提示词），传 `en` 等其他语言码则按该语言转写。
 - `translate.py <transcript.json|grouped.txt> <输出.md> [model] [base_url]` —— 分块忠实翻译为简体中文（模型/通道自动跟随环境变量，块间不共享上下文、流式写文件、断点续传、失败切半重试、剥离国旗 emoji 规避内容风控），把翻译从 agent 上下文剥离以省 token。读 `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）、`ANTHROPIC_DEFAULT_HAIKU_MODEL`、`ANTHROPIC_BASE_URL`；`CHUNK_CHARS` 控制单块字符数。
 - `group.py <transcript.json> <grouped.txt>` —— 分段 + 时间戳。
+- `split_chapters.py <transcript.json> <chapters.json> [--gap 4] [--min 60]` —— 按停顿间隔自动划分章节边界（零 API），替代 agent 读全文分章。
+- `assemble.py <translated.txt> <chapters.json> <meta.json> <输出.md>` —— 本地拼装成稿（零 API）：frontmatter + 按时间戳归入章节 + 版权声明，替代 agent 读全文拼装。
 - `md2epub.py <md路径> <epub路径>` —— 标准 EPUB3（含目录 nav + toc.ncx），按 `##` 分章，`## 视频信息` 表格并入封面页。
 
 ## 输出位置
