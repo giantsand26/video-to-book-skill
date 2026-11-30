@@ -70,7 +70,9 @@ def main():
             continue
         start = starts[i]
         end = starts[i + 1] if i + 1 < len(starts) else last_ts + 1
-        lines += [f"## {fmt(start)} - {fmt(end)}", ""]
+        title = chapters[i].get("title")
+        head = f"## {title}" if title else f"## {fmt(start)} - {fmt(end)}"
+        lines += [head, ""]
         for ts, text in sec:
             lines += [f"[{fmt(ts)}] {text}", ""]
 

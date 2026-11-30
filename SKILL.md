@@ -66,7 +66,7 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
 4. **分组 + 分章**（本地，零 API）：`scripts/group.py <transcript.json> <grouped.txt>` 按句末标点 + 字数分段、加 `[MM:SS]` 时间戳；`scripts/split_chapters.py <transcript.json> <chapters.json>` 按停顿间隔划分章节边界。二者都不调模型，替代 agent 读全文分章。
 5. **翻译 + 拼装成稿（agent 不读全文）**：
    - 翻译/校订：`batch_text.py prepare` → `run_batches.py work/batches --sleep 4`（串行调 flash）→ `batch_text.py finish` 得 `translated.txt`。agent 只发命令，不读全文、不翻译。
-   - 拼装：`scripts/assemble.py <translated.txt> <chapters.json> <meta.json> <输出.md>` 自动拼 frontmatter + 章节 + 版权声明。agent 只写几行 `meta.json`（title/channel/date/duration/url/language）。
+   - 拼装：`scripts/assemble.py <translated.txt> <chapters.json> <meta.json> <输出.md>` 自动拼 frontmatter + 章节 + 版权声明。agent 只写几行 `meta.json`（title/channel/date/duration/url/language）。如需语义化章节标题，先跑 `title_chapters.py`（flash 每章一次调用、输入约 150 字，成本极低），否则章节用时间范围标题。
    - 旧脚本 `translate.py` 仅供不要求时间戳的兼容流程：
      ```
      python3 scripts/translate.py <transcript.json|grouped.txt> <输出.md>
@@ -96,7 +96,8 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
 - `translate.py <transcript.json|grouped.txt> <输出.md> [model] [base_url]` —— 分块忠实翻译为简体中文（模型/通道自动跟随环境变量，块间不共享上下文、流式写文件、断点续传、失败切半重试、剥离国旗 emoji 规避内容风控），把翻译从 agent 上下文剥离以省 token。读 `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）、`ANTHROPIC_DEFAULT_HAIKU_MODEL`、`ANTHROPIC_BASE_URL`；`CHUNK_CHARS` 控制单块字符数。
 - `group.py <transcript.json> <grouped.txt>` —— 分段 + 时间戳。
 - `split_chapters.py <transcript.json> <chapters.json> [--gap 4] [--min 60]` —— 按停顿间隔自动划分章节边界（零 API），替代 agent 读全文分章。
-- `assemble.py <translated.txt> <chapters.json> <meta.json> <输出.md>` —— 本地拼装成稿（零 API）：frontmatter + 按时间戳归入章节 + 版权声明，替代 agent 读全文拼装。
+- `title_chapters.py <translated.txt> <chapters.json> [--chars 150] [--sleep 1]` —— 可选：用 flash 给每章起 6-12 字语义标题（每章一次调用，输入约 150 字），写回 chapters.json 的 title。
+- `assemble.py <translated.txt> <chapters.json> <meta.json> <输出.md>` —— 本地拼装成稿（零 API）：frontmatter + 按时间戳归入章节 + 版权声明，章节标题优先用 title、否则用时间范围，替代 agent 读全文拼装。
 - `md2epub.py <md路径> <epub路径>` —— 标准 EPUB3（含目录 nav + toc.ncx），按 `##` 分章，`## 视频信息` 表格并入封面页。
 
 ## 输出位置

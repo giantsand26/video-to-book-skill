@@ -39,6 +39,7 @@ git clone https://github.com/giantsand26/video-to-book-skill.git ~/.codex/skills
     ├── batch_text.py     # 结构化小批次 prepare/accept/finish（零 API）
     ├── run_batches.py    # 串行调 flash 翻译/校订（防限流）
     ├── translate.py      # 旧分块翻译（不要求时间戳的兼容流程）
+    ├── title_chapters.py # 可选：flash 给每章起语义标题
     ├── assemble.py       # 本地拼装成稿（frontmatter+章节+版权，零 API）
     └── md2epub.py        # markdown → EPUB3
 ```
