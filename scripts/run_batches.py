@@ -53,7 +53,10 @@ def auth_headers():
 def call_api(system, user):
     endpoint = BASE_URL + "/v1/messages"
     payload = {"model": MODEL, "max_tokens": 8192, "system": system,
-               "messages": [{"role": "user", "content": user}]}
+               "messages": [{"role": "user", "content": user}],
+               # DeepSeek 等推理模型默认会输出 thinking 块，消耗 max_tokens 导致大块超时；
+               # 关闭思考后 8192 足够（实测大块 ~10s 完成），否则需把 max_tokens 抬到 4 万。
+               "thinking": {"type": "disabled"}}
     headers = {"anthropic-version": "2023-06-01", "content-type": "application/json"}
     headers.update(auth_headers())
     req = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers)

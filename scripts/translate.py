@@ -99,6 +99,8 @@ def call_api(text, model, base_url, auth_headers):
         "max_tokens": MAX_TOKENS,
         "system": SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": text}],
+        # 关闭推理模型的 thinking 块，避免其消耗 max_tokens 导致大块超时
+        "thinking": {"type": "disabled"},
     }
     headers = {
         "anthropic-version": API_VERSION,

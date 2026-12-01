@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""fetch_subs.py — 下载 YouTube 字幕，带 cookies 自动重导与代理回退。
+"""fetch_subs.py — 下载 YouTube 字幕的兜底链，返回明确退出码。
 
-把「反复试错」固化成一条确定的 fallback 链，并返回明确退出码，让调用方（agent）
-一眼判断下一步是「继续」还是「转本地 Whisper ASR」。
+把「反复试错」固化成一条确定的 fallback 链，让调用方（agent）一眼判断下一步。
 
 用法:
     python3 fetch_subs.py <URL> <输出前缀> [--lang zh-TW,zh-Hans,zh] [--auto]
@@ -12,34 +11,37 @@
     1. 用预导出 cookies（~/.config/yt-dlp/cookies.txt）直接抓
     2. 报「Sign in to confirm you're not a bot」→ 自动从 Chrome 重导 cookies 再抓一次
     3. 字幕内容为空 / 格式不可用 → 走本地代理再抓一次
-    4. 仍失败 → 明确诊断 + 退出码 2（提示转本地 ASR）
+    4. 切 yt-transcript-pro 多后端级联（watch → auto，打 YouTube 不同接口面）
+    5. 仍失败 → 明确诊断 + 退出码 2（转本地 ASR 或 B站镜像）
 
 退出码:
     0   成功，字幕已写入 <前缀>.<lang>.vtt
-    2   字幕不可得，应转本地 Whisper ASR（音频可下）
+    2   字幕不可得（含「视频级 bot 检测」），应转本地 ASR 或 B站镜像
     3   其他错误（网络/参数等）
 """
 import argparse
-import os
-import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-COOKIES = Path.home() / ".config" / "yt-dlp" / "cookies.txt"
+HOME = Path.home()
+COOKIES = HOME / ".config" / "yt-dlp" / "cookies.txt"
 PROXY = "http://127.0.0.1:7897"
-# 报错关键字 → 对应 fallback 动作
-BOT_MSG = "Sign in to confirm you're not a bot"
-NO_FORMAT_MSG = "Requested format is not available"
+VENV_BIN = HOME / ".claude" / "venvs" / "ytpro-venv" / "bin"
 
 
 def yt_dlp_bin():
-    # 优先用 PATH 里的；homebrew 老版本有 n-challenge 不兼容 bug 时退回 /tmp 新版
-    for cand in (shutil.which("yt-dlp"), "/tmp/ytvenv/bin/yt-dlp"):
-        if cand and Path(cand).exists():
-            return cand
+    # 优先永久 venv 里的 pip 新版（homebrew 老版本有 n-challenge 不兼容 bug）
+    for cand in (VENV_BIN / "yt-dlp", shutil.which("yt-dlp")):
+        if cand and Path(str(cand)).exists():
+            return str(cand)
     raise RuntimeError("未找到 yt-dlp，请先安装")
+
+
+def yttp_bin():
+    p = VENV_BIN / "yt-transcript-pro"
+    return str(p) if p.exists() else None
 
 
 def run(cmd):
@@ -48,8 +50,7 @@ def run(cmd):
 
 def reexport_cookies():
     """从 Chrome 重导 cookies 到 ~/.config/yt-dlp/cookies.txt（会弹一次钥匙串）。"""
-    ytdlp = yt_dlp_bin()
-    r = run([ytdlp, "--cookies-from-browser", "chrome", "--cookies", str(COOKIES),
+    r = run([yt_dlp_bin(), "--cookies-from-browser", "chrome", "--cookies", str(COOKIES),
              "--skip-download", "--print", "%(title)s", "https://www.youtube.com/"])
     if r.returncode == 0:
         print(f"已重导 cookies → {COOKIES}", flush=True)
@@ -58,25 +59,49 @@ def reexport_cookies():
     return False
 
 
-def try_download(url, prefix, lang, extra_args):
-    """返回 (ok, stderr)。ok=True 且字幕文件非空才算成功。"""
-    ytdlp = yt_dlp_bin()
-    out = f"{prefix}"
-    cmd = [ytdlp, "--no-warnings", "--skip-download",
-           "--write-auto-subs", "--sub-langs", lang, "--sub-format", "vtt",
-           "-o", out] + extra_args + [url]
-    r = run(cmd)
-    err = r.stderr
-    # 检查是否真的写出了非空字幕
-    written = ""
+def find_written(prefix):
+    """返回 prefix* 下最新非空的字幕文件路径，没有则返回空串。"""
+    found = []
     for ext in ("vtt", "srt"):
-        p = Path(f"{out}.{ext}")
-        if p.exists() and p.stat().st_size > 0:
-            written = str(p)
-            break
+        found += [p for p in Path(prefix).parent.glob(f"{Path(prefix).name}*.{ext}")
+                  if p.stat().st_size > 0]
+    return str(max(found, key=lambda p: p.stat().st_mtime)) if found else ""
+
+
+def try_download(url, prefix, lang, extra_args):
+    """返回 (ok, 写出文件路径)。用 yt-dlp 抓，成功且非空才算数。"""
+    cmd = [yt_dlp_bin(), "--no-warnings", "--skip-download",
+           "--write-auto-subs", "--sub-langs", lang, "--sub-format", "vtt",
+           "-o", prefix] + extra_args + [url]
+    r = run(cmd)
+    written = find_written(prefix)
     if r.returncode == 0 and written:
         return True, written
-    return False, err
+    return False, r.stderr
+
+
+def try_yttp(url, prefix, lang):
+    """用 yt-transcript-pro 多后端级联抓，成功则复制为 <前缀>.<lang>.vtt。"""
+    yttp = yttp_bin()
+    if not yttp:
+        return False, "yt-transcript-pro 未安装"
+    tmp = Path(f"{prefix}.yttp-tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    for backend in ("watch", "auto"):
+        cmd = [yttp, "extract", url, "-o", str(tmp), "-f", "vtt",
+               "--no-resume", "--cookies", str(COOKIES),
+               "--languages", lang, "--proxy", PROXY, "-b", backend]
+        run(cmd)
+        subs = [p for p in list(tmp.glob("*.vtt")) + list(tmp.glob("*.srt"))
+                if p.stat().st_size > 0]
+        if subs:
+            written = max(subs, key=lambda p: p.stat().st_mtime)
+            out = Path(f"{prefix}{written.suffix}")
+            shutil.copy(written, out)
+            shutil.rmtree(tmp, ignore_errors=True)
+            return True, str(out)
+    shutil.rmtree(tmp, ignore_errors=True)
+    return False, "yt-transcript-pro 未取得字幕"
 
 
 def main():
@@ -111,9 +136,15 @@ def main():
         print(f"OK {out}", flush=True)
         return 0
 
-    # 第 4 步：全部失败 → 明确诊断
-    print("字幕不可得：cookies 已重导、代理已尝试仍失败。", file=sys.stderr, flush=True)
-    print("建议：转本地 Whisper ASR（下载音频 → transcribe.py）。", file=sys.stderr, flush=True)
+    # 第 4 步：切 yt-transcript-pro 多后端级联（打 YouTube 不同接口面）
+    ok, out = try_yttp(args.url, args.prefix, args.lang)
+    if ok:
+        print(f"OK {out}", flush=True)
+        return 0
+
+    # 第 5 步：全部失败 → 明确诊断
+    print("字幕不可得：cookies 已重导、代理与 yt-transcript-pro 已尝试仍失败。", file=sys.stderr, flush=True)
+    print("建议：转本地 Whisper ASR，或找 B站同源镜像（视频级 bot 检测时）。", file=sys.stderr, flush=True)
     return 2
 
 

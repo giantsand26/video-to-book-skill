@@ -41,7 +41,8 @@ def auth_headers():
 
 def call_title(user):
     payload = {"model": MODEL, "max_tokens": 64, "system": SYSTEM,
-               "messages": [{"role": "user", "content": user}]}
+               "messages": [{"role": "user", "content": user}],
+               "thinking": {"type": "disabled"}}
     headers = {"anthropic-version": "2023-06-01", "content-type": "application/json"}
     headers.update(auth_headers())
     req = urllib.request.Request(BASE_URL + "/v1/messages",
