@@ -49,7 +49,7 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
 - **中文默认全篇校订（`--all`），不默认只修脏段**：Whisper 中文的逗号切句、缺标点、近音错字普遍存在且规则检测不到，默认直接全篇捋顺。只有抽样（分层：开头/中间/结尾 + 专名密集段 + 低音质段）显示近乎干净时，才跳过全篇。错字聚集分布，10% 小样本极易漏掉重灾区，不能凭标点数量或小样本抽样宣布「干净」。
 
 1. **判断字幕与元数据**：用 baoyu-youtube-transcript 的 `--list`，或 `yt-dlp --list-subs`。同时 `yt-dlp --print "%(title)s ||| %(channel)s ||| %(duration)s秒 ||| %(upload_date)s"` 拿标题/频道/时长/日期。
-2. **有字幕**：优先抓 `zh` / `zh-Hans`；只有英文（或 en-US 误判）时抓英文再翻译成简体中文。
+2. **有字幕**：优先抓 `zh` / `zh-Hans`；只有英文（或 en-US 误判）时抓英文再翻译成简体中文。**字幕抓取统一走 `python3 scripts/fetch_subs.py <URL> <输出前缀> [--lang zh-TW,zh-Hans,zh]`**，它内置 fallback 链：预导出 cookies → 报「Sign in to confirm you're not a bot」自动从 Chrome 重导 cookies → 走本地代理再试。退出码 `2` 表示字幕内容拿不到（IP 限流时字幕列表能列出但内容接口返回空），**立即转本地 ASR，不要再反复重试**。
 3. **无字幕 → 先判断语言类型**（这一步是关键，很多"访谈/解读类"视频是混合语言）：
    - 观察标题、频道、简介，以及音频前几句，判断是：**纯中文** / **纯英文** / **混合语言**（常见形态：英文访谈/英文原声 + 中文主播点评，或反之）。
    - **纯中文**：`transcribe.py` 用默认 `zh` 直接转写。
@@ -91,6 +91,7 @@ description: 把视频/链接转成可阅读的文档（markdown + EPUB），存
 
 - `batch_text.py prepare|accept|finish` —— 默认处理入口：结构化小批次、逐 ID 缓存、输入变更检测、只补失败段落、完整性检查。无额外依赖和模型调用；`--help` 查看参数。
 - `run_batches.py <workdir> [--sleep 4] [--max-retry 5] [--glossary FILE]` —— 串行执行批请求：逐批调 API（绝不并发）、批间冷却、失败指数退避、自动 accept 循环只补缺失段。依赖与 `translate.py` 相同的环境变量。
+- `fetch_subs.py <URL> <输出前缀> [--lang zh-TW,zh-Hans,zh]` —— 下载 YouTube 字幕的兜底脚本：预导出 cookies → 报「Sign in」自动重导 Chrome cookies → 走代理回退；退出码 `2` 表示字幕内容拿不到（应转本地 ASR）。用它替代手工反复试 yt-dlp 参数。
 
 - `transcribe.py <audio.mp3> <transcript.json> [language]` —— faster-whisper small / int8 / beam5 / vad；第三个参数指定语言，缺省 `zh`（中文带简体断句提示词），传 `en` 等其他语言码则按该语言转写。
 - `translate.py <transcript.json|grouped.txt> <输出.md> [model] [base_url]` —— 分块忠实翻译为简体中文（模型/通道自动跟随环境变量，块间不共享上下文、流式写文件、断点续传、失败切半重试、剥离国旗 emoji 规避内容风控），把翻译从 agent 上下文剥离以省 token。读 `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）、`ANTHROPIC_DEFAULT_HAIKU_MODEL`、`ANTHROPIC_BASE_URL`；`CHUNK_CHARS` 控制单块字符数。

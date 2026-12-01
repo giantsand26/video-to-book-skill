@@ -143,6 +143,13 @@ def translate_chunk(text, model, base_url, auth_headers, depth=0):
 # 主流程
 # ---------------------------------------------------------------------------
 def main():
+    # 回填缺失的 ANTHROPIC_* 环境变量（子 agent / Obsidian 插件环境可能未继承）
+    try:
+        from _env import load_env
+        load_env()
+    except Exception:
+        pass
+
     if len(sys.argv) < 3:
         print(__doc__)
         sys.exit(1)

@@ -27,6 +27,14 @@ import urllib.request
 
 socket.setdefaulttimeout(120)
 
+# 子 agent / Obsidian 插件的 Bash 环境可能未继承 ANTHROPIC_*，缺省时从
+# ~/.claude/settings.json 的 env 字段回填，避免因缺凭据反复退出无进展。
+try:
+    from _env import load_env
+    load_env()
+except Exception:
+    pass
+
 BASE_URL = os.environ.get("ANTHROPIC_BASE_URL", "").rstrip("/")
 MODEL = os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL") or os.environ.get("ANTHROPIC_MODEL")
 AUTH_TOKEN = os.environ.get("ANTHROPIC_AUTH_TOKEN")
