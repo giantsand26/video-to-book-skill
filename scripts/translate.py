@@ -13,14 +13,12 @@ translate.py — 分块翻译视频转写为简体中文 markdown（忠实翻译
     grouped.txt     : group.py 输出（带 [MM:SS] 前缀，时间戳会被剥离）
 
 Codex 版本使用本机 Codex CLI，模型由 Codex 当前配置决定，也可用
-CODEX_TRANSLATION_MODEL 指定低成本模型。
+CODEX_TRANSLATION_MODEL 指定低成本模型，model 参数可显式覆盖。
     CHUNK_CHARS                    可选，单块字符数，默认 2500
-
-    model 可用命令行参数显式覆盖。
 
 特性:
     - 断点续传：中途报错/中断，重跑会从上次完成处继续
-    - 自动重试：单块失败先切半再试，仍失败则打印 request_id 并中止
+    - 自动重试：单块失败先切半再试，仍失败则打印错误并中止
     - 自动剥离国旗 emoji，减少特殊符号触发内容过滤的概率
 """
 
@@ -29,14 +27,11 @@ import os
 import re
 import subprocess
 import sys
-import urllib.error
 
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
 CHUNK_CHARS = int(os.environ.get("CHUNK_CHARS", "2500"))
-MAX_TOKENS = 4096
-API_VERSION = "2023-06-01"
 
 SYSTEM_PROMPT = (
     "你是专业的字幕翻译。请将下面的视频语音转写文本逐句忠实翻译成简体中文。\n"
@@ -88,7 +83,7 @@ def split_chunks(text):
 # ---------------------------------------------------------------------------
 # Codex CLI 调用
 # ---------------------------------------------------------------------------
-def call_api(text, model, base_url, auth_headers):
+def call_codex(text, model):
     codex = os.environ.get("CODEX_APP_RUNTIME_CLI_PATH", "codex")
     cmd = [codex, "exec", "--ephemeral", "--skip-git-repo-check",
            "--sandbox", "read-only", "--color", "never"]
@@ -103,27 +98,19 @@ def call_api(text, model, base_url, auth_headers):
 
 
 # ---------------------------------------------------------------------------
-# 带重试的翻译：失败先把块切半，仍失败抛出带 request_id 的错误
+# 带重试的翻译：失败先把块切半，仍失败抛出错误并中止
 # ---------------------------------------------------------------------------
-def translate_chunk(text, model, base_url, auth_headers, depth=0):
+def translate_chunk(text, model, depth=0):
     try:
-        return call_api(text, model, base_url, auth_headers)
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "ignore")
-        rid = ""
-        try:
-            rid = json.loads(body)["error"].get("request_id", "")
-        except Exception:
-            pass
-        # 块还够切半，且没切太多次 → 切半重试（应对单块过大 / 单块命中风控）
+        return call_codex(text, model)
+    except Exception as e:
+        # 块还够切半，且没切太多次 → 切半重试（应对单块过大 / 单块命中过滤）
         if len(text) > 400 and depth < 3:
             half = len(text) // 2
-            a = translate_chunk(text[:half], model, base_url, auth_headers, depth + 1)
-            b = translate_chunk(text[half:], model, base_url, auth_headers, depth + 1)
+            a = translate_chunk(text[:half], model, depth + 1)
+            b = translate_chunk(text[half:], model, depth + 1)
             return a + b
-        raise RuntimeError(
-            f"翻译失败 HTTP {e.code}: {body} (request_id: {rid})"
-        ) from e
+        raise RuntimeError(f"翻译失败: {str(e)[:200]}") from e
 
 
 # ---------------------------------------------------------------------------
@@ -138,11 +125,8 @@ def main():
 
     # 模型：命令行 > CODEX_TRANSLATION_MODEL > Codex 当前配置
     model = sys.argv[3] if len(sys.argv) > 3 else (
-        os.environ.get("CODEX_TRANSLATION_MODEL")
-        or ""
+        os.environ.get("CODEX_TRANSLATION_MODEL") or ""
     )
-    base_url = ""
-    auth_headers = {}
 
     text = strip_flags(load_text(src))
     chunks = split_chunks(text)
@@ -162,7 +146,7 @@ def main():
         for i in range(done, total):
             chunk = chunks[i]
             print(f"[{i + 1}/{total}] 翻译中…（{len(chunk)} 字）", flush=True)
-            translated = translate_chunk(chunk, model, base_url, auth_headers).strip()
+            translated = translate_chunk(chunk, model).strip()
             f.write(translated + "\n\n")
             f.flush()
             open(progress_path, "w").write(str(i + 1))
