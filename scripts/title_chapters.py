@@ -73,7 +73,7 @@ def main():
     paras = []
     for block in open(args.translated, encoding="utf-8").read().split("\n\n"):
         block = block.strip()
-        m = re.match(r"^\[(\d{1,2}):(\d{2})\]\s*(.*)$", block, re.S)
+        m = re.match(r"^\[(\d+):(\d{2})\]\s*(.*)$", block, re.S)
         if m:
             paras.append((to_sec(m.group(1) + ":" + m.group(2)), m.group(3).strip()))
     if not paras:
